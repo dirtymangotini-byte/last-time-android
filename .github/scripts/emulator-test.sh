@@ -12,6 +12,12 @@ rc=${PIPESTATUS[0]}
 if [ "$rc" -ne 0 ]; then
   echo "=== failure excerpt ==="
   grep -E "FAILED|Assertion|Exception|Error|expected|Could not|tests completed" /tmp/ui.log | tail -30
-  grep -h -A30 "<failure" app/build/outputs/androidTest-results/connected/debug/*.xml 2>/dev/null | head -60
+  echo "=== xml failures ==="
+  for f in app/build/outputs/androidTest-results/connected/debug/*.xml; do
+    echo "### $f"
+    sed -n '/<failure/,/<\/failure>/p' "$f" | head -80
+  done
+  echo "=== last 120 lines ==="
+  tail -120 /tmp/ui.log
 fi
 exit "$rc"
