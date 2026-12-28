@@ -1,0 +1,193 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Unit tests
+        run: gradle testDebugUnitTest --no-daemon --console=plain
+
+      - name: Read app version
+        id: version
+        run: |
+          version_name=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts | head -1)
+          version_code=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts | head -1)
+          test -n "$version_name"
+          test -n "$version_code"
+          echo "name=$version_name" >> "$GITHUB_OUTPUT"
+          echo "code=$version_code" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble debug APK
+        run: gradle assembleDebug --no-daemon --console=plain
+
+      - name: Collect APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/lasttime-${{ steps.version.outputs.name }}.apk"
+          ls -l "dist/lasttime-${{ steps.version.outputs.name }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lasttime-apk
+          path: dist/lasttime-${{ steps.version.outputs.name }}.apk
+          if-no-files-found: error
+          retention-days: 90
+
+  emulator:
+    name: Emulator UI journey
+    needs: build
+    # The Android emulator action is supported on the 24.04 runner image.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      # KVM gives the Android emulator hardware acceleration on the runner.
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lasttime-apk
+          path: apk
+
+      # Installs the APK artifact, boots the app, then runs the full on-device Compose
+      # journey in app/src/androidTest: sections and order, add, reset and Undo, detail and
+      # history, edit, delete, Settings, What's new and a real JSON backup round trip.
+      - name: Run emulator UI tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 36
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash .github/scripts/emulator-test.sh
+
+  release:
+    name: Publish release
+    needs: [build, emulator]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lasttime-apk
+          path: dist
+
+      - name: Read app version
+        id: version
+        run: |
+          version_name=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts | head -1)
+          version_code=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' app/build.gradle.kts | head -1)
+          test -n "$version_name"
+          test -n "$version_code"
+          echo "name=$version_name" >> "$GITHUB_OUTPUT"
+          echo "code=$version_code" >> "$GITHUB_OUTPUT"
+          ls -l "dist/lasttime-$version_name.apk"
+
+      # One release per version. If the tag already exists, the versioned release step
+      # below does not touch that release, its notes or its APK.
+      - name: Check whether this version tag exists
+        id: tag
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v${{ steps.version.outputs.name }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Tag v${{ steps.version.outputs.name }} already exists."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Tag v${{ steps.version.outputs.name }} is new."
+          fi
+
+      - name: Prepare release notes
+        if: steps.tag.outputs.exists == 'false'
+        run: |
+          version="${{ steps.version.outputs.name }}"
+          code="${{ steps.version.outputs.code }}"
+          {
+            echo "Version ${version} · build ${code}"
+            echo
+            echo "## What's new"
+            echo
+            awk -v ver="$version" '
+              $0 ~ "^## " ver "[[:space:]]*$" { found=1; next }
+              found && /^## / { exit }
+              found && /^- / { sub(/^- /, "• "); print }
+            ' CHANGELOG.md
+            echo
+            echo "The APK file is \`lasttime-${version}.apk\`. Install it on an Android 8.0+ phone, or update from Settings → Check for updates inside LastTime."
+          } > release-body.md
+          echo "--- release-body.md ---"
+          cat release-body.md
+
+      # Every version gets one release, tagged v<version>, with its own APK.
+      - name: Publish versioned release
+        if: steps.tag.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.name }}
+          name: LastTime ${{ steps.version.outputs.name }}
+          make_latest: true
+          body_path: release-body.md
+          files: dist/lasttime-${{ steps.version.outputs.name }}.apk
+          fail_on_unmatched_files: true
+
+      # Older installed apps look at the android-latest release. Keep it pointing at the
+      # newest APK. The in-app updater reads the versioned release above, not this page.
+      # This step runs on every successful main build so it can recover if the versioned
+      # release was already published but this update failed.
+      - name: Update android-latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: LastTime — Android APK
+          make_latest: false
+          body: |
+            Version ${{ steps.version.outputs.name }} · build ${{ steps.version.outputs.code }}
+
+            This page points at the newest APK: LastTime ${{ steps.version.outputs.name }}, build ${{ steps.version.outputs.code }} (commit ${{ github.sha }}).
+
+            The APK file is named `lasttime-${{ steps.version.outputs.name }}.apk`. The versioned release for this build is tagged `v${{ steps.version.outputs.name }}`.
+          files: dist/lasttime-${{ steps.version.outputs.name }}.apk
+          fail_on_unmatched_files: true
