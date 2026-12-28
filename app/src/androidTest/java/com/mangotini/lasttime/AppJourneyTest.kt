@@ -278,7 +278,7 @@ class AppJourneyTest {
         waitForTag("import_backup_button")
         composeRule.onNodeWithTag("import_backup_button").performClick()
         waitForText("Replace all data?")
-        waitForText("This backup has 2 items and 3 dates.")
+        waitForText("This backup has 2 items and 3 dates. Importing replaces every item and all history on this phone. This cannot be undone.")
         composeRule.onNodeWithTag("confirm_import_button").performClick()
         waitForText("Backup restored: 2 items and 3 dates.")
         waitForNoText("Replace all data?")
